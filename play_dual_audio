@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""
+play_dual_audio - Play a video with two simultaneous audio tracks routed to
+two different PipeWire/PulseAudio output devices, using VLC or mpv.
+"""
+
+import argparse
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+from pathlib import Path
+
+
+BOLD = "\033[1m"
+DIM = "\033[2m"
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+RESET = "\033[0m"
+
+
+def detect_players() -> list[str]:
+    """Return available players in priority order (VLC first by default)."""
+    players = []
+    if shutil.which("vlc"):
+        players.append("vlc")
+    if shutil.which("mpv"):
+        players.append("mpv")
+    return players
+
+
+def check_base_dependencies() -> None:
+    missing = [cmd for cmd in ("ffprobe", "pactl") if shutil.which(cmd) is None]
+    if missing:
+        print(f"{RED}Error:{RESET} missing required dependencies: {', '.join(missing)}", file=sys.stderr)
+        sys.exit(1)
+
+
+def get_audio_tracks(video_path: Path) -> list[dict]:
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-select_streams", "a",
+        "-show_entries", "stream=index,codec_name,channels,channel_layout,sample_rate:stream_tags=language,title",
+        "-of", "json",
+        str(video_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"{RED}Error reading audio tracks with ffprobe:{RESET}\n{res.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+
+    data = json.loads(res.stdout or "{}")
+    tracks = []
+    for aid, stream in enumerate(data.get("streams", []), start=1):
+        tags = stream.get("tags") or {}
+        lang = tags.get("language") or "und"
+        title = tags.get("title") or ""
+        codec = stream.get("codec_name") or "?"
+        channels = stream.get("channels") or 2
+        layout = stream.get("channel_layout") or f"{channels}ch"
+        tracks.append({
+            "aid": aid,
+            "lang": lang,
+            "title": title,
+            "codec": codec,
+            "channels": channels,
+            "layout": layout,
+        })
+    return tracks
+
+
+def get_sinks() -> list[dict]:
+    res = subprocess.run(["pactl", "--format=json", "list", "sinks"], capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"{RED}Error listing audio outputs (pactl):{RESET}\n{res.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+
+    sinks = []
+    for s in json.loads(res.stdout or "[]"):
+        name = s.get("name", "")
+        if name.startswith("dual_audio_split"):
+            continue
+        sinks.append({
+            "name": name,
+            "description": s.get("description") or name,
+            "state": s.get("state") or "",
+        })
+    return sinks
+
+
+def get_sink_volume_pct(sink_name: str) -> str:
+    res = subprocess.run(["pactl", "get-sink-volume", sink_name], capture_output=True, text=True)
+    if res.returncode != 0:
+        return "?"
+    m = re.search(r"(\d+%)", res.stdout)
+    vol = m.group(1) if m else "?"
+    mute_res = subprocess.run(["pactl", "get-sink-mute", sink_name], capture_output=True, text=True)
+    muted = "yes" in (mute_res.stdout or "").lower()
+    return f"{vol} (MUTED)" if muted else vol
+
+
+def get_vlc_sink_inputs(pid: int) -> list[dict]:
+    res = subprocess.run(["pactl", "--format=json", "list", "sink-inputs"], capture_output=True, text=True)
+    if res.returncode != 0:
+        return []
+    items = []
+    pid_str = str(pid)
+    for si in json.loads(res.stdout or "[]"):
+        props = si.get("properties") or {}
+        if props.get("application.process.id") == pid_str:
+            ch_map = si.get("channel_map") or ""
+            channels = len([c for c in ch_map.split(",") if c.strip()]) if ch_map else 0
+            vol_dict = si.get("volume") or {}
+            first_vol = next(iter(vol_dict.values()), {}) if isinstance(vol_dict, dict) else {}
+            vol_pct = first_vol.get("value_percent", "?") if isinstance(first_vol, dict) else "?"
+            items.append({
+                "index": si["index"],
+                "sink": si.get("sink"),
+                "channels": channels,
+                "volume": vol_pct,
+                "mute": bool(si.get("mute", False)),
+            })
+    items.sort(key=lambda x: x["index"])
+    return items
+
+
+def format_track(t: dict) -> str:
+    parts = [f"Track {t['aid']}", f"[{t['lang'].upper()}]"]
+    if t["title"]:
+        parts.append(t["title"])
+    parts.append(f"({t['codec']} {t['layout']})")
+    return " ".join(parts)
+
+
+def parse_volume(raw: str) -> tuple[str, str]:
+    """
+    Parse user volume input (e.g. '100%', '70%', '0.7', '-6dB').
+    Returns (ffmpeg_value, pactl_value).
+    """
+    s = raw.strip()
+    if not s:
+        return "1.0", "100%"
+    if s.endswith("%"):
+        val = float(s[:-1].replace(",", "."))
+        if val < 0:
+            raise ValueError("Volume cannot be negative")
+        ff = f"{val / 100.0:.3f}".rstrip("0").rstrip(".") or "0"
+        return ff, f"{round(val)}%"
+    if re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?[dD][bB]", s):
+        db = s.replace(",", ".")[:-2] + "dB"
+        return db, db
+    val = float(s.replace(",", "."))
+    if val < 0:
+        raise ValueError("Volume cannot be negative")
+    return str(val), f"{round(val * 100)}%"
+
+
+def prompt_choice(title: str, items: list[str], default_idx: int = 1) -> int:
+    print(f"\n{BOLD}{CYAN}{title}{RESET}")
+    for i, item in enumerate(items, start=1):
+        marker = f"{GREEN}*{RESET}" if i == default_idx else " "
+        print(f"  {marker} [{i}] {item}")
+    while True:
+        raw = input(f"Select [1-{len(items)}] (default {default_idx}): ").strip()
+        if not raw:
+            return default_idx - 1
+        if raw.isdigit():
+            idx = int(raw)
+            if 1 <= idx <= len(items):
+                return idx - 1
+        print(f"{YELLOW}Invalid choice. Enter a number between 1 and {len(items)}.{RESET}")
+
+
+def prompt_volume(label: str, default: str = "100%") -> tuple[str, str]:
+    while True:
+        raw = input(f"  Initial volume for {label} (e.g. 100%, 70%, 0.7, -6dB) [default {default}]: ").strip()
+        if not raw:
+            return parse_volume(default)
+        try:
+            return parse_volume(raw)
+        except ValueError:
+            print(f"{YELLOW}  Invalid format. Examples: 100%, 70%, 0.7, -6dB.{RESET}")
+
+
+def prompt_delay(label: str) -> int:
+    while True:
+        raw = input(f"  Delay in ms for {label} (useful to compensate Bluetooth latency) [default 0]: ").strip()
+        if not raw:
+            return 0
+        if raw.isdigit():
+            return int(raw)
+        print(f"{YELLOW}  Enter an integer >= 0 (in milliseconds).{RESET}")
+
+
+def configure_route(
+    route_num: int,
+    tracks: list[dict],
+    sinks: list[dict],
+    default_track: int,
+    default_sink: int,
+    ask_delay: bool,
+) -> dict:
+    print(f"\n{BOLD}=== Configure Output {route_num} ==={RESET}")
+    track_labels = [format_track(t) for t in tracks]
+    t_idx = prompt_choice(f"Which audio track for Output {route_num}?", track_labels, default_track)
+    track = tracks[t_idx]
+
+    sink_labels = [f"{s['description']} {DIM}({s['state'].lower()}){RESET}" for s in sinks]
+    s_idx = prompt_choice(f"Which output device should receive '{format_track(track)}'?", sink_labels, default_sink)
+    sink = sinks[s_idx]
+
+    vol_ff, vol_pa = prompt_volume(sink["description"])
+    delay = prompt_delay(sink["description"]) if ask_delay else 0
+
+    return {
+        "track": track,
+        "sink": sink,
+        "vol_ff": vol_ff,
+        "vol_pa": vol_pa,
+        "delay": delay,
+    }
+
+
+def build_mpv_lavfi(route1: dict, route2: dict) -> str:
+    aid1 = route1["track"]["aid"]
+    aid2 = route2["track"]["aid"]
+
+    def make_chain(vol: str, delay: int) -> str:
+        parts = ["aresample=48000", "aformat=channel_layouts=stereo", f"volume={vol}"]
+        if delay > 0:
+            parts.append(f"adelay={delay}|{delay}")
+        return ",".join(parts)
+
+    c1 = make_chain(route1["vol_ff"], route1["delay"])
+    c2 = make_chain(route2["vol_ff"], route2["delay"])
+
+    if aid1 == aid2:
+        return (
+            f"[aid{aid1}]asplit=2[in1][in2];"
+            f"[in1]{c1}[r1];"
+            f"[in2]{c2}[r2];"
+            f"[r1][r2]join=inputs=2:channel_layout=quad:map=0.0-FL|0.1-FR|1.0-BL|1.1-BR[ao]"
+        )
+    return (
+        f"[aid{aid1}]{c1}[r1];"
+        f"[aid{aid2}]{c2}[r2];"
+        f"[r1][r2]join=inputs=2:channel_layout=quad:map=0.0-FL|0.1-FR|1.0-BL|1.1-BR[ao]"
+    )
+
+
+def verify_sink_ports(sink_name: str) -> bool:
+    res = subprocess.run(["pw-link", "-i"], capture_output=True, text=True)
+    ports = set(res.stdout.splitlines())
+    return f"{sink_name}:playback_FL" in ports and f"{sink_name}:playback_FR" in ports
+
+
+def render_live_panel(player: str, route1: dict, route2: dict, vol1: str, vol2: str) -> None:
+    sys.stdout.write("\033[2J\033[H")
+    sys.stdout.write(f"{BOLD}{GREEN}▶ Playing Dual Audio ({player.upper()}){RESET}\n\n")
+    extra1 = f", delay: {route1['delay']}ms" if player == "mpv" else ""
+    extra2 = f", delay: {route2['delay']}ms" if player == "mpv" else ""
+    sys.stdout.write(
+        f"  {BOLD}Output 1:{RESET} {format_track(route1['track'])}\n"
+        f"            -> {CYAN}{route1['sink']['description']}{RESET} "
+        f"(volume: {BOLD}{vol1}{RESET}{extra1})\n\n"
+    )
+    sys.stdout.write(
+        f"  {BOLD}Output 2:{RESET} {format_track(route2['track'])}\n"
+        f"            -> {CYAN}{route2['sink']['description']}{RESET} "
+        f"(volume: {BOLD}{vol2}{RESET}{extra2})\n\n"
+    )
+    sys.stdout.write(f"{DIM}Live terminal controls:{RESET}\n")
+    sys.stdout.write("  [1] -5%  [2] +5%  [m] mute  -> Output 1\n")
+    sys.stdout.write("  [3] -5%  [4] +5%  [n] mute  -> Output 2\n")
+    sys.stdout.write(f"  [q] stop playback (or close the {player} window)\n")
+    sys.stdout.flush()
+
+
+def run_mpv(video_path: Path, route1: dict, route2: dict, extra_args: list[str]) -> int:
+    if shutil.which("pw-link") is None:
+        print(f"{RED}Error:{RESET} 'pw-link' (PipeWire) is required for mpv mode.", file=sys.stderr)
+        return 1
+
+    for r in (route1, route2):
+        if not verify_sink_ports(r["sink"]["name"]):
+            print(
+                f"{RED}Error:{RESET} PipeWire ports not found for '{r['sink']['description']}' ({r['sink']['name']}).",
+                file=sys.stderr,
+            )
+            return 1
+
+    sink_name = f"dual_audio_split_{os.getpid()}"
+    mod_res = subprocess.run(
+        [
+            "pactl", "load-module", "module-null-sink",
+            f"sink_name={sink_name}",
+            "channels=4",
+            "channel_map=front-left,front-right,rear-left,rear-right",
+            "sink_properties=device.description=DualAudioSplit",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if mod_res.returncode != 0:
+        print(f"{RED}Error creating virtual PipeWire sink:{RESET} {mod_res.stderr.strip()}", file=sys.stderr)
+        return 1
+
+    mod_id = mod_res.stdout.strip()
+    proc = None
+    old_term = None
+
+    def cleanup() -> None:
+        if old_term is not None and sys.stdin.isatty():
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term)
+            except Exception:
+                pass
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        subprocess.run(["pactl", "unload-module", mod_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def handle_signal(signum, frame):
+        cleanup()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    try:
+        for _ in range(30):
+            res = subprocess.run(["pw-link", "-o"], capture_output=True, text=True)
+            if f"{sink_name}:monitor_RR" in res.stdout.splitlines():
+                break
+            time.sleep(0.1)
+
+        links = [
+            (f"{sink_name}:monitor_FL", f"{route1['sink']['name']}:playback_FL"),
+            (f"{sink_name}:monitor_FR", f"{route1['sink']['name']}:playback_FR"),
+            (f"{sink_name}:monitor_RL", f"{route2['sink']['name']}:playback_FL"),
+            (f"{sink_name}:monitor_RR", f"{route2['sink']['name']}:playback_FR"),
+        ]
+        for src, dst in links:
+            r = subprocess.run(["pw-link", src, dst], capture_output=True, text=True)
+            if r.returncode != 0:
+                print(f"{RED}Error linking {src} -> {dst}:{RESET} {r.stderr.strip()}", file=sys.stderr)
+                return 1
+
+        lavfi = build_mpv_lavfi(route1, route2)
+        cmd = [
+            "mpv",
+            f"--audio-device=pipewire/{sink_name}",
+            "--audio-channels=quad",
+            f"--lavfi-complex={lavfi}",
+            *extra_args,
+            str(video_path),
+        ]
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        if sys.stdin.isatty():
+            fd = sys.stdin.fileno()
+            old_term = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+
+            def redraw() -> None:
+                v1 = f"{route1['vol_pa']} gain | device {get_sink_volume_pct(route1['sink']['name'])}"
+                v2 = f"{route2['vol_pa']} gain | device {get_sink_volume_pct(route2['sink']['name'])}"
+                render_live_panel("mpv", route1, route2, v1, v2)
+
+            redraw()
+            while proc.poll() is None:
+                ready, _, _ = select.select([sys.stdin], [], [], 0.25)
+                if not ready:
+                    continue
+                ch = sys.stdin.read(1)
+                if ch == "1":
+                    subprocess.run(["pactl", "set-sink-volume", route1["sink"]["name"], "-5%"])
+                    redraw()
+                elif ch == "2":
+                    subprocess.run(["pactl", "set-sink-volume", route1["sink"]["name"], "+5%"])
+                    redraw()
+                elif ch == "m":
+                    subprocess.run(["pactl", "set-sink-mute", route1["sink"]["name"], "toggle"])
+                    redraw()
+                elif ch == "3":
+                    subprocess.run(["pactl", "set-sink-volume", route2["sink"]["name"], "-5%"])
+                    redraw()
+                elif ch == "4":
+                    subprocess.run(["pactl", "set-sink-volume", route2["sink"]["name"], "+5%"])
+                    redraw()
+                elif ch == "n":
+                    subprocess.run(["pactl", "set-sink-mute", route2["sink"]["name"], "toggle"])
+                    redraw()
+                elif ch in ("q", "Q"):
+                    proc.terminate()
+                    break
+            print("\nStopped.")
+        else:
+            proc.wait()
+
+        if proc.returncode not in (0, -15, None):
+            err = proc.stderr.read() if proc.stderr else ""
+            if err.strip():
+                print(f"{YELLOW}mpv stderr:{RESET}\n{err.strip()}", file=sys.stderr)
+        return proc.returncode or 0
+    finally:
+        cleanup()
+
+
+def run_vlc(video_path: Path, route1: dict, route2: dict, extra_args: list[str]) -> int:
+    if route1["track"]["aid"] == route2["track"]["aid"]:
+        print(
+            f"{YELLOW}Note:{RESET} VLC cannot duplicate the exact same track to two outputs; "
+            f"use mpv mode if you want the same track on both devices.",
+            file=sys.stderr,
+        )
+        return 1
+
+    cmd = [
+        "vlc",
+        "--sout", "#display",
+        "--sout-all",
+        *extra_args,
+        str(video_path),
+    ]
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    old_term = None
+
+    def cleanup() -> None:
+        if old_term is not None and sys.stdin.isatty():
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term)
+            except Exception:
+                pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def handle_signal(signum, frame):
+        cleanup()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    aid1 = route1["track"]["aid"]
+    aid2 = route2["track"]["aid"]
+    configured_ids: set[int] = set()
+    si_map: dict[int, int] = {}  # route_num (1 or 2) -> sink_input_index
+
+    def sync_vlc_streams() -> bool:
+        """Detect and route VLC sink-inputs to the chosen devices; mute unused tracks."""
+        nonlocal si_map
+        inputs = get_vlc_sink_inputs(proc.pid)
+        if not inputs:
+            return False
+
+        current_ids = {si["index"] for si in inputs}
+        if current_ids == configured_ids:
+            return False
+
+        new_map: dict[int, int] = {}
+        for pos, si in enumerate(inputs, start=1):
+            idx = si["index"]
+            if pos == aid1:
+                subprocess.run(["pactl", "move-sink-input", str(idx), route1["sink"]["name"]], stderr=subprocess.DEVNULL)
+                subprocess.run(["pactl", "set-sink-input-volume", str(idx), route1["vol_pa"]], stderr=subprocess.DEVNULL)
+                subprocess.run(["pactl", "set-sink-input-mute", str(idx), "0"], stderr=subprocess.DEVNULL)
+                new_map[1] = idx
+            elif pos == aid2:
+                subprocess.run(["pactl", "move-sink-input", str(idx), route2["sink"]["name"]], stderr=subprocess.DEVNULL)
+                subprocess.run(["pactl", "set-sink-input-volume", str(idx), route2["vol_pa"]], stderr=subprocess.DEVNULL)
+                subprocess.run(["pactl", "set-sink-input-mute", str(idx), "0"], stderr=subprocess.DEVNULL)
+                new_map[2] = idx
+            else:
+                subprocess.run(["pactl", "set-sink-input-mute", str(idx), "1"], stderr=subprocess.DEVNULL)
+
+        configured_ids.clear()
+        configured_ids.update(current_ids)
+        si_map = new_map
+        return True
+
+    def get_stream_vol_str(route_num: int) -> str:
+        idx = si_map.get(route_num)
+        if idx is None:
+            return "waiting for stream..."
+        for si in get_vlc_sink_inputs(proc.pid):
+            if si["index"] == idx:
+                return f"{si['volume']} (MUTED)" if si["mute"] else si["volume"]
+        return "?"
+
+    try:
+        if sys.stdin.isatty():
+            fd = sys.stdin.fileno()
+            old_term = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+
+            def redraw() -> None:
+                render_live_panel("vlc", route1, route2, get_stream_vol_str(1), get_stream_vol_str(2))
+
+            redraw()
+            last_poll = 0.0
+            while proc.poll() is None:
+                now = time.monotonic()
+                if now - last_poll >= 0.4:
+                    last_poll = now
+                    if sync_vlc_streams():
+                        redraw()
+
+                ready, _, _ = select.select([sys.stdin], [], [], 0.2)
+                if not ready:
+                    continue
+                ch = sys.stdin.read(1)
+                if ch == "1" and 1 in si_map:
+                    subprocess.run(["pactl", "set-sink-input-volume", str(si_map[1]), "-5%"])
+                    redraw()
+                elif ch == "2" and 1 in si_map:
+                    subprocess.run(["pactl", "set-sink-input-volume", str(si_map[1]), "+5%"])
+                    redraw()
+                elif ch == "m" and 1 in si_map:
+                    subprocess.run(["pactl", "set-sink-input-mute", str(si_map[1]), "toggle"])
+                    redraw()
+                elif ch == "3" and 2 in si_map:
+                    subprocess.run(["pactl", "set-sink-input-volume", str(si_map[2]), "-5%"])
+                    redraw()
+                elif ch == "4" and 2 in si_map:
+                    subprocess.run(["pactl", "set-sink-input-volume", str(si_map[2]), "+5%"])
+                    redraw()
+                elif ch == "n" and 2 in si_map:
+                    subprocess.run(["pactl", "set-sink-input-mute", str(si_map[2]), "toggle"])
+                    redraw()
+                elif ch in ("q", "Q"):
+                    proc.terminate()
+                    break
+            print("\nStopped.")
+        else:
+            while proc.poll() is None:
+                sync_vlc_streams()
+                time.sleep(0.4)
+
+        return proc.returncode or 0
+    finally:
+        cleanup()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="play_dual_audio",
+        description="Play a video routing two audio tracks to two different PipeWire/PulseAudio outputs.",
+        epilog="Extra arguments after '--' are forwarded directly to the selected player (e.g. play_dual_audio video.mkv -- --fs).",
+    )
+    parser.add_argument("video", help="Path to the video file")
+    parser.add_argument(
+        "-p", "--player",
+        choices=["vlc", "mpv"],
+        help="Skip player selection prompt and use the specified player",
+    )
+    args, extra_args = parser.parse_known_args()
+    if extra_args and extra_args[0] == "--":
+        extra_args = extra_args[1:]
+
+    check_base_dependencies()
+    players = detect_players()
+    if not players:
+        print(f"{RED}Error:{RESET} neither 'vlc' nor 'mpv' was found in PATH.", file=sys.stderr)
+        sys.exit(1)
+
+    video_path = Path(args.video).expanduser().resolve()
+    if not video_path.is_file():
+        print(f"{RED}Error:{RESET} file not found: {video_path}", file=sys.stderr)
+        sys.exit(1)
+
+    tracks = get_audio_tracks(video_path)
+    if not tracks:
+        print(f"{RED}Error:{RESET} no audio tracks found in {video_path.name}", file=sys.stderr)
+        sys.exit(1)
+
+    sinks = get_sinks()
+    if len(sinks) < 2:
+        print(
+            f"{RED}Error:{RESET} at least 2 audio output devices are required (found {len(sinks)}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    print(f"{BOLD}{GREEN}play_dual_audio{RESET} — {video_path.name}")
+    print(f"{DIM}Detected {len(tracks)} audio track(s) and {len(sinks)} output device(s).{RESET}")
+
+    if args.player:
+        if args.player not in players:
+            print(f"{RED}Error:{RESET} requested player '{args.player}' is not installed.", file=sys.stderr)
+            sys.exit(1)
+        player = args.player
+    elif len(players) == 1:
+        player = players[0]
+        print(f"{DIM}Using player: {player}{RESET}")
+    else:
+        labels = [
+            "VLC  (full GUI, separate PulseAudio/PipeWire stream per track)" if p == "vlc"
+            else "mpv  (single 4-channel PipeWire stream, supports delay & same-track duplication)"
+            for p in players
+        ]
+        # VLC is first in `players` when both are installed, so default_idx=1 picks VLC
+        p_idx = prompt_choice("Which player would you like to use?", labels, default_idx=1)
+        player = players[p_idx]
+
+    while True:
+        default_t2 = 2 if len(tracks) >= 2 else 1
+        ask_delay = player == "mpv"
+        route1 = configure_route(1, tracks, sinks, default_track=1, default_sink=1, ask_delay=ask_delay)
+
+        default_s2 = 1
+        for i, s in enumerate(sinks, start=1):
+            if s["name"] != route1["sink"]["name"]:
+                default_s2 = i
+                break
+        route2 = configure_route(2, tracks, sinks, default_track=default_t2, default_sink=default_s2, ask_delay=ask_delay)
+
+        print(f"\n{BOLD}=== Summary ({player.upper()}) ==={RESET}")
+        d1 = f", delay: {route1['delay']}ms" if ask_delay else ""
+        d2 = f", delay: {route2['delay']}ms" if ask_delay else ""
+        print(f"  Output 1: {format_track(route1['track'])} -> {CYAN}{route1['sink']['description']}{RESET} (vol: {route1['vol_pa']}{d1})")
+        print(f"  Output 2: {format_track(route2['track'])} -> {CYAN}{route2['sink']['description']}{RESET} (vol: {route2['vol_pa']}{d2})")
+        if route1["sink"]["name"] == route2["sink"]["name"]:
+            print(f"  {YELLOW}Warning: both outputs are routed to the same device.{RESET}")
+        if player == "vlc" and route1["track"]["aid"] == route2["track"]["aid"]:
+            print(f"  {YELLOW}Warning: VLC cannot route the same track to two devices. Choose different tracks or use mpv.{RESET}")
+
+        confirm = input("\nPress [Enter] to start, [r] to reconfigure, or [q] to quit: ").strip().lower()
+        if confirm == "q":
+            sys.exit(0)
+        if confirm == "r":
+            continue
+        break
+
+    if player == "vlc":
+        rc = run_vlc(video_path, route1, route2, extra_args)
+    else:
+        rc = run_mpv(video_path, route1, route2, extra_args)
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()
