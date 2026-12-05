@@ -4,6 +4,8 @@ Play a single video with **two audio tracks at the same time**, each routed to a
 
 > Example: dubbed audio on a Bluetooth speaker + original audio on wired headphones — in sync, from one command.
 
+![Demo](https://raw.githubusercontent.com/PA-Philos/play-dual-audio/assets/demo.gif)
+
 ## Install
 
 ```bash
