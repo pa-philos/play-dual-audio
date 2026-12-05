@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-play_dual_audio - Play a video with two simultaneous audio tracks routed to
+play-dual-audio - Play a video with two simultaneous audio tracks routed to
 two different PipeWire/PulseAudio output devices, using VLC or mpv.
 """
 
@@ -165,20 +165,82 @@ def parse_volume(raw: str) -> tuple[str, str]:
     return str(val), f"{round(val * 100)}%"
 
 
+def _read_key(fd: int) -> str:
+    """Read a single keypress, decoding ANSI arrow-key escape sequences."""
+    ch = os.read(fd, 1)
+    if not ch:
+        return ""
+    if ch == b"\x1b":
+        # Check if an escape sequence follows
+        if select.select([fd], [], [], 0.05)[0]:
+            seq = os.read(fd, 2)
+            if seq == b"[A":
+                return "UP"
+            if seq == b"[B":
+                return "DOWN"
+        return "ESC"
+    if ch in (b"\r", b"\n"):
+        return "ENTER"
+    if ch == b"\x03":
+        raise KeyboardInterrupt
+    return ch.decode("utf-8", errors="ignore")
+
+
 def prompt_choice(title: str, items: list[str], default_idx: int = 1) -> int:
-    print(f"\n{BOLD}{CYAN}{title}{RESET}")
-    for i, item in enumerate(items, start=1):
-        marker = f"{GREEN}*{RESET}" if i == default_idx else " "
-        print(f"  {marker} [{i}] {item}")
-    while True:
-        raw = input(f"Select [1-{len(items)}] (default {default_idx}): ").strip()
-        if not raw:
-            return default_idx - 1
-        if raw.isdigit():
-            idx = int(raw)
-            if 1 <= idx <= len(items):
-                return idx - 1
-        print(f"{YELLOW}Invalid choice. Enter a number between 1 and {len(items)}.{RESET}")
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print(f"\n{BOLD}{CYAN}{title}{RESET}")
+        for i, item in enumerate(items, start=1):
+            marker = f"{GREEN}*{RESET}" if i == default_idx else " "
+            print(f"  {marker} [{i}] {item}")
+        while True:
+            raw = input(f"Select [1-{len(items)}] (default {default_idx}): ").strip()
+            if not raw:
+                return default_idx - 1
+            if raw.isdigit():
+                idx = int(raw)
+                if 1 <= idx <= len(items):
+                    return idx - 1
+            print(f"{YELLOW}Invalid choice. Enter a number between 1 and {len(items)}.{RESET}")
+
+    selected = max(0, min(default_idx - 1, len(items) - 1))
+    fd = sys.stdin.fileno()
+    old_term = termios.tcgetattr(fd)
+
+    print(f"\n{BOLD}{CYAN}{title}{RESET} {DIM}(↑/↓ to move, Enter to select){RESET}")
+
+    def draw(first: bool = False) -> None:
+        if not first:
+            sys.stdout.write(f"\033[{len(items)}A")
+        for i, item in enumerate(items):
+            sys.stdout.write("\r\033[2K")
+            if i == selected:
+                sys.stdout.write(f"  {GREEN}{BOLD}❯ {item}{RESET}\n")
+            else:
+                sys.stdout.write(f"    {DIM}{item}{RESET}\n")
+        sys.stdout.flush()
+
+    try:
+        sys.stdout.write("\033[?25l")  # Hide cursor
+        tty.setcbreak(fd)
+        draw(first=True)
+        while True:
+            key = _read_key(fd)
+            if key in ("UP", "k", "K"):
+                selected = (selected - 1) % len(items)
+                draw()
+            elif key in ("DOWN", "j", "J"):
+                selected = (selected + 1) % len(items)
+                draw()
+            elif key == "ENTER":
+                return selected
+            elif key.isdigit() and 1 <= int(key) <= len(items):
+                selected = int(key) - 1
+                draw()
+                return selected
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
+        sys.stdout.write("\033[?25h")  # Restore cursor
+        sys.stdout.flush()
 
 
 def prompt_volume(label: str, default: str = "100%") -> tuple[str, str]:
@@ -574,9 +636,9 @@ def run_vlc(video_path: Path, route1: dict, route2: dict, extra_args: list[str])
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        prog="play_dual_audio",
+        prog="play-dual-audio",
         description="Play a video routing two audio tracks to two different PipeWire/PulseAudio outputs.",
-        epilog="Extra arguments after '--' are forwarded directly to the selected player (e.g. play_dual_audio video.mkv -- --fs).",
+        epilog="Extra arguments after '--' are forwarded directly to the selected player (e.g. play-dual-audio video.mkv -- --fs).",
     )
     parser.add_argument("video", help="Path to the video file")
     parser.add_argument(
@@ -612,7 +674,7 @@ def main() -> None:
         )
         sys.exit(1)
 
-    print(f"{BOLD}{GREEN}play_dual_audio{RESET} — {video_path.name}")
+    print(f"{BOLD}{GREEN}play-dual-audio{RESET} — {video_path.name}")
     print(f"{DIM}Detected {len(tracks)} audio track(s) and {len(sinks)} output device(s).{RESET}")
 
     if args.player:
@@ -655,10 +717,14 @@ def main() -> None:
         if player == "vlc" and route1["track"]["aid"] == route2["track"]["aid"]:
             print(f"  {YELLOW}Warning: VLC cannot route the same track to two devices. Choose different tracks or use mpv.{RESET}")
 
-        confirm = input("\nPress [Enter] to start, [r] to reconfigure, or [q] to quit: ").strip().lower()
-        if confirm == "q":
+        action = prompt_choice(
+            "Ready to play?",
+            ["Start playback", "Reconfigure", "Quit"],
+            default_idx=1,
+        )
+        if action == 2:
             sys.exit(0)
-        if confirm == "r":
+        if action == 1:
             continue
         break
 
