@@ -17,7 +17,7 @@ ln -sf "$(pwd)/play-dual-audio" ~/.local/bin/play-dual-audio
 <summary>Requirements</summary>
 
 - Linux with **PipeWire** (`pipewire-pulse`) or **PulseAudio**
-- Python 3.10+ *(standard library only — zero external Python packages)*
+- Python 3.10+
 - `ffprobe` (`ffmpeg`) and `pactl` (`libpulse`)
 - **VLC** and/or **mpv** (mpv also needs `pw-link` from `pipewire`)
 
@@ -39,6 +39,7 @@ An arrow-key menu (`↑`/`↓`, `Enter`) lets you pick:
 play-dual-audio -p vlc video.mkv                    # skip player prompt
 play-dual-audio -p mpv video.mkv                    # force mpv
 play-dual-audio video.mkv -- --fs --sub-file=en.srt # forward args to player
+play-dual-audio --check-update                      # check GitHub Releases (read-only)
 ```
 
 ### Live Controls
